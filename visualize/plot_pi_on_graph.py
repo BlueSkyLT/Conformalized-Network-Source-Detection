@@ -127,7 +127,7 @@ def get_source_nodes(ground_truth):
 
 
 def plot_graph_with_probabilities(G, probs, source_nodes, title, output_path=None,
-                                   figsize=(20, 20), layout='spring', 
+                                   figsize=(20, 20), layout='spectral', 
                                    node_size=100, cmap='Reds',
                                    edge_alpha=0.6, edge_width=0.8, seed=42,
                                    zoom_gt=False, zoom_hops=2):
@@ -239,7 +239,7 @@ def plot_graph_with_probabilities(G, probs, source_nodes, title, output_path=Non
     # Draw edges first (so nodes are on top) - more visible now
     print("  Drawing edges...")
     nx.draw_networkx_edges(G, pos, ax=ax, alpha=edge_alpha, 
-                           width=edge_width, edge_color='black')
+                           width=edge_width, edge_color='grey')
     
     # Draw nodes
     print("  Drawing nodes...")
