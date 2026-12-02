@@ -65,9 +65,9 @@ class LambdaRules:
     4. Apply λ₃ (stopping rule) to limit set size
     
     Attributes:
-        lambda1: Diversity rejection threshold
-        lambda2: Quality (minimum probability) threshold
-        lambda3: Stopping rule (cumulative probability) threshold
+        lambda1: Diversity rejection threshold in [0, 1]
+        lambda2: Quality (minimum probability) threshold in [0, 1]
+        lambda3: Normalized stopping aggressiveness in [0, 1]
         gamma: Distance decay parameter for kernel function
     """
     
@@ -79,12 +79,13 @@ class LambdaRules:
         Args:
             lambda1: Diversity rejection threshold (reject if max(K(d)*π) > λ₁)
             lambda2: Minimum probability threshold (reject if π < λ₂)
-            lambda3: Cumulative probability threshold for stopping
+            lambda3: Normalized cumulative-mass threshold (0 = stop immediately,
+                     1 = keep all candidates surviving earlier rules)
             gamma: Distance decay parameter
         """
-        self.lambda1 = lambda1
-        self.lambda2 = lambda2
-        self.lambda3 = lambda3
+        self.lambda1 = float(np.clip(lambda1, 0.0, 1.0))
+        self.lambda2 = float(np.clip(lambda2, 0.0, 1.0))
+        self.lambda3 = float(np.clip(lambda3, 0.0, 1.0))
         self.gamma = gamma
     
     def diversity_rejection_score(self, v: int, selected_set: Set[int], 
@@ -176,17 +177,30 @@ class LambdaRules:
         """
         Apply λ₃ stopping rule.
         
-        Stop adding nodes when cumulative probability sum exceeds λ₃.
+        Stop adding nodes when cumulative probability reaches a normalized
+        fraction λ₃ of the total candidate probability mass.
         
         Args:
             candidate_nodes: List of candidate node indices (should be sorted by prob)
             probs: Array of P(source) for each node
         
         Returns:
-            List of nodes before stopping threshold
+            List of selected nodes under normalized stopping threshold
         """
         # Sort by probability (descending) if not already
         sorted_nodes = sorted(candidate_nodes, key=lambda x: probs[x], reverse=True)
+
+        if len(sorted_nodes) == 0:
+            return []
+
+        if self.lambda3 <= 0.0:
+            return []
+
+        total_mass = float(sum(probs[v] for v in sorted_nodes))
+        if total_mass <= 0.0:
+            return []
+
+        target_mass = self.lambda3 * total_mass
         
         cumulative_prob = 0.0
         accepted_nodes = []
@@ -195,7 +209,7 @@ class LambdaRules:
             cumulative_prob += probs[v]
             accepted_nodes.append(v)
             
-            if cumulative_prob >= self.lambda3:
+            if cumulative_prob >= target_mass:
                 break
         
         return accepted_nodes
@@ -302,18 +316,18 @@ def generate_lambda_grid(n_points: int = 10) -> List[Tuple[float, float, float]]
     Generate a grid of lambda configurations for search.
     
     Args:
-        n_points: Number of points per dimension
+        n_points: Number of points per dimension (capped at 10)
     
     Returns:
         List of (λ₁, λ₂, λ₃) tuples
     """
-    lambda1_values = np.linspace(0.1, 1.0, n_points)
-    lambda2_values = np.linspace(0.01, 0.5, n_points)
-    # λ₃ can exceed 1.0 because it represents a cumulative probability threshold
-    # across multiple nodes. When multiple high-probability nodes are present,
-    # stopping earlier (λ₃ < 1) creates more compact sets, while λ₃ > 1 allows
-    # more nodes to be included before stopping.
-    lambda3_values = np.linspace(0.5, 2.0, n_points)
+    # Search budget policy: never exceed 10 grid points per dimension.
+    n_points = int(np.clip(n_points, 2, 10))
+
+    # All lambda axes are normalized to [0, 1].
+    lambda1_values = np.linspace(0.0, 1.0, n_points)
+    lambda2_values = np.linspace(0.0, 1.0, n_points)
+    lambda3_values = np.linspace(0.0, 1.0, n_points)
     
     grid = []
     for l1 in lambda1_values:

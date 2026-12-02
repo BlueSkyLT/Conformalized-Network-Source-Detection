@@ -127,7 +127,7 @@ def get_source_nodes(ground_truth):
 
 
 def plot_graph_with_probabilities(G, probs, source_nodes, title, output_path=None,
-                                   figsize=(20, 20), layout='spectral', 
+                                   figsize=(20, 20), layout='spring', 
                                    node_size=100, cmap='Reds',
                                    edge_alpha=0.6, edge_width=0.8, seed=42,
                                    zoom_gt=False, zoom_hops=2):
@@ -218,18 +218,27 @@ def plot_graph_with_probabilities(G, probs, source_nodes, title, output_path=Non
     node_probs = np.array(node_probs)
     
     # Uniform node sizes
-    node_sizes = np.full(len(node_list), node_size)
+    #node_sizes = np.full(len(node_list), node_size)
     
     # Compute edge colors for nodes (red for GT sources, black for others)
     node_edge_colors = []
     node_edge_widths = []
+    node_sizes = []
     for node in node_list:
         if node in source_set:
             node_edge_colors.append('red')
             node_edge_widths.append(3.0)  # Thicker edge for GT sources
-        else:
+            node_sizes.append(node_size * 1.5)  # Larger size for GT sources
+        # nodes with P(source) > 0 but not GT sources to be highlighted differently 
+        elif probs[node] > 0:
             node_edge_colors.append('black')
-            node_edge_widths.append(1.0)
+            node_edge_widths.append(1.0)  # Standard edge for non-sources with positive prob
+            node_sizes.append(node_size)  # Standard size for non-sources with positive prob
+        else: # Non-source nodes with zero probability get thinner black edges
+            # no edge color for non-source nodes with zero probability to reduce clutter
+            node_edge_colors.append('none')  # Lighter edge for non-sources with zero prob
+            node_edge_widths.append(0)  # Thinner edge for non-s
+            node_sizes.append(node_size * 0.5)  # Slightly smaller size for zero-prob non-sources
     
     # Create colormap for node fill (Reds: white=0, red=1)
     colormap = plt.colormaps.get_cmap(cmap)
@@ -268,8 +277,11 @@ def plot_graph_with_probabilities(G, probs, source_nodes, title, output_path=Non
         Line2D([0], [0], marker='o', color='w', markerfacecolor='darkred', 
                markeredgecolor='red', markeredgewidth=3.0, markersize=12,
                label=f'GT Source ({len(source_nodes)} nodes)'),
-        Line2D([0], [0], marker='o', color='w', markerfacecolor='mistyrose', 
-               markeredgecolor='black', markeredgewidth=1.0, markersize=10,
+        Line2D([0], [0], marker='o', color='w', markerfacecolor='lightcoral',
+                markeredgecolor='black', markeredgewidth=1.0, markersize=10,
+                label=f'Non-Source with P>0 ({np.sum((probs > 0) & (~np.isin(node_list_all, source_nodes)))} nodes)'),
+        Line2D([0], [0], marker='o', color='grey', markerfacecolor='mistyrose', 
+               markeredgecolor='black', markeredgewidth=1.0, markersize=5,
                label=f'Non-Source ({n_nodes - len(source_nodes)} nodes)'),
     ]
     ax.legend(handles=legend_elements, loc='upper left', fontsize=10)

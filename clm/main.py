@@ -38,6 +38,9 @@ except ImportError:
     from clm.utils import recall_score, recall_score_gtunknown, cpquantile, set_truncate
 
 
+MAX_N_GRID = 10
+
+
 def setup_logging(output_path: str, verbose: bool = True) -> logging.Logger:
     """
     Setup logging to both file and console.
@@ -413,7 +416,14 @@ def main():
     parser.add_argument('--ltt_alpha', type=float, default=0.1, help='LTT recall tolerance')
     parser.add_argument('--ltt_delta', type=float, default=0.1, help='LTT failure probability')
     parser.add_argument('--gamma', type=float, default=1.0, help='Distance decay parameter')
-    parser.add_argument('--n_grid', type=int, default=10, help='Lambda grid points per dimension')
+    parser.add_argument('--n_grid', type=int, default=10,
+                        help='Lambda grid points per dimension (capped at 10)')
+    parser.add_argument('--ltt_n_jobs', type=int, default=0,
+                        help='Stage-1 worker processes (0=auto, 1=serial, -1=all CPUs)')
+    parser.add_argument('--ltt_reweight_opt', type=int, default=0,
+                        help='Enable optimization-only residual reweighting in Stage 1 (0/1)')
+    parser.add_argument('--ltt_reweight_strength', type=float, default=1.0,
+                        help='Strength for Stage 1 residual reweighting when enabled')
     parser.add_argument('--output_dir', type=str, default='clm/output', help='Output directory')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
     parser.add_argument('--verbose', action='store_true', default=True, 
@@ -429,6 +439,13 @@ def main():
     
     # Setup logging
     logger = setup_logging(output_path, verbose=args.verbose)
+
+    if args.n_grid > MAX_N_GRID:
+        logger.warning(
+            f"Requested n_grid={args.n_grid} exceeds budget policy. "
+            f"Clipping to {MAX_N_GRID}."
+        )
+        args.n_grid = MAX_N_GRID
     
     logger.info("=" * 60)
     logger.info("CPNet-CLM: Conformal Language Modeling for Source Detection")
@@ -441,6 +458,9 @@ def main():
     logger.info(f"  LTT Delta: {args.ltt_delta}")
     logger.info(f"  Gamma: {args.gamma}")
     logger.info(f"  N_grid: {args.n_grid}")
+    logger.info(f"  LTT workers: {args.ltt_n_jobs}")
+    logger.info(f"  LTT reweight opt: {bool(args.ltt_reweight_opt)}")
+    logger.info(f"  LTT reweight strength: {args.ltt_reweight_strength}")
     logger.info(f"  Seed: {args.seed}")
     
     # Load data
@@ -501,6 +521,9 @@ def main():
         epsilon=args.ltt_alpha,
         gamma=args.gamma,
         n_grid_points=args.n_grid,
+        n_jobs=args.ltt_n_jobs,
+        reweight_opt=bool(args.ltt_reweight_opt),
+        reweight_strength=args.ltt_reweight_strength,
         verbose=True,
         logger=logger
     )

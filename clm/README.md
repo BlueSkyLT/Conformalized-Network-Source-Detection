@@ -65,7 +65,10 @@ $$\text{Reject } v \text{ if: } \hat{\pi}(v) < \lambda_2$$
 
 Stops adding nodes when cumulative probability is sufficient:
 
-$$\text{Stop if: } \sum_{v \in \mathcal{C}_\lambda} \hat{\pi}(v) \ge \lambda_3$$
+$$\text{Stop if: } \sum_{v \in \mathcal{C}_\lambda^{\text{selected}}} \hat{\pi}(v) \ge \lambda_3 \cdot \sum_{v \in \mathcal{C}_\lambda} \hat{\pi}(v)$$
+
+- λ3 is normalized in [0,1]
+- λ3=0 keeps none, λ3=1 keeps all candidates surviving earlier rules
 
 ---
 
@@ -99,11 +102,18 @@ best_lambda, valid_lambdas = calibrate_ltt(
 ```bash
 # Run full CLM process
 python clm/main.py --graph highSchool \
-    --exp_name SIR_nsrc7_Rzero43.44_beta0.25_gamma0.15_T30_ls21200_nf16
+    --exp_name SIR_nsrc7_Rzero43.44_beta0.25_gamma0.15_T30_ls21200_nf16 \
+    --ltt_n_jobs 0
 
 # Test if found lambdas improve results
 python clm/test.py --graph highSchool \
     --exp_name SIR_nsrc7_Rzero43.44_beta0.25_gamma0.15_T30_ls21200_nf16
+
+Notes:
+- Stage 1 Pareto candidate scoring supports multiprocessing.
+- Use `--ltt_n_jobs 1` for serial mode, `--ltt_n_jobs -1` for all CPUs, and `--ltt_n_jobs 0` for auto mode.
+- Optional optimization-only reweighting is available via `--ltt_reweight_opt 1`.
+- Set reweight strength with `--ltt_reweight_strength` (default `1.0`).
 ```
 
 ### Visualization

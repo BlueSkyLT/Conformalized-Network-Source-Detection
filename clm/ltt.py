@@ -17,17 +17,27 @@ Reference: https://doi.org/10.48550/arXiv.2306.10193
 import os
 import sys
 import logging
+import multiprocessing as mp
 import numpy as np
 from scipy.stats import binom
 from typing import List, Tuple, Dict, Set, Optional
 import networkx as nx
 from dataclasses import dataclass
 
+
+MAX_N_GRID = 10
+
+
+_POOL_SAMPLES = None
+_POOL_GRAPH = None
+_POOL_GAMMA = 1.0
+_POOL_SAMPLE_WEIGHTS = None
+
 # Handle imports for both direct execution and module import
 try:
-    from lambda_rules import LambdaRules, evaluate_lambda_config, generate_lambda_grid
+    from lambda_rules import LambdaRules, generate_lambda_grid
 except ImportError:
-    from clm.lambda_rules import LambdaRules, evaluate_lambda_config, generate_lambda_grid
+    from clm.lambda_rules import LambdaRules, generate_lambda_grid
 
 
 @dataclass
@@ -43,6 +53,127 @@ class LambdaCandidate:
     @property
     def config(self) -> Tuple[float, float, float]:
         return (self.lambda1, self.lambda2, self.lambda3)
+
+
+def _resolve_n_jobs(n_jobs: Optional[int]) -> int:
+    """Resolve process count from user input.
+
+    None or 0 means auto. Negative values follow joblib-style semantics,
+    e.g. -1 means all CPUs, -2 means all but one.
+    """
+    cpu_count = os.cpu_count() or 1
+    if n_jobs is None or n_jobs == 0:
+        return max(1, min(cpu_count, 8))
+    if n_jobs < 0:
+        return max(1, cpu_count + 1 + n_jobs)
+    return max(1, int(n_jobs))
+
+
+def _init_candidate_pool(samples: List[Dict], G: nx.Graph, gamma: float,
+                         sample_weights: Optional[np.ndarray]) -> None:
+    """Initializer for multiprocessing pool worker state."""
+    global _POOL_SAMPLES, _POOL_GRAPH, _POOL_GAMMA, _POOL_SAMPLE_WEIGHTS
+    _POOL_SAMPLES = samples
+    _POOL_GRAPH = G
+    _POOL_GAMMA = gamma
+    _POOL_SAMPLE_WEIGHTS = sample_weights
+
+
+def _evaluate_candidate_pool(lambda_config: Tuple[float, float, float]) -> Tuple[Tuple[float, float, float], float, float]:
+    """Evaluate one lambda candidate inside worker process."""
+    summary = compute_candidate_summary(
+        lambda_config,
+        _POOL_SAMPLES,
+        _POOL_GRAPH,
+        _POOL_GAMMA,
+        sample_weights=_POOL_SAMPLE_WEIGHTS
+    )
+    return lambda_config, summary['risk'], summary['efficiency']
+
+
+def compute_candidate_summary(lambda_config: Tuple[float, float, float],
+                              samples: List[Dict], G: nx.Graph,
+                              gamma: float = 1.0,
+                              sample_weights: Optional[np.ndarray] = None) -> Dict:
+    """Compute risk and efficiency statistics in a single pass over samples."""
+    rules = LambdaRules(lambda_config[0], lambda_config[1], lambda_config[2], gamma)
+
+    n_samples = len(samples)
+    n_gt_rejected = 0
+    n_full_recall = 0
+    recalls = []
+    sizes = []
+    total_fp_removed = 0
+    total_fp_remaining = 0
+    weighted_mode = sample_weights is not None
+
+    if sample_weights is None:
+        sample_weights = np.ones(n_samples, dtype=float)
+    else:
+        sample_weights = np.asarray(sample_weights, dtype=float)
+        if len(sample_weights) != n_samples:
+            raise ValueError("sample_weights length must match samples length")
+        sample_weights = np.clip(sample_weights, 0.0, None)
+
+    weight_sum = float(np.sum(sample_weights))
+    if weight_sum <= 0.0:
+        sample_weights = np.ones(n_samples, dtype=float)
+        weight_sum = float(n_samples)
+
+    for sample in samples:
+        refined = rules.refine_cp_set(
+            sample['cp_set'], sample['probs'], G, sample.get('infected_nodes')
+        )
+
+        true_sources = set(np.nonzero(sample['ground_truths'])[0])
+        n_true = len(true_sources)
+        n_hit = len(refined & true_sources)
+
+        if n_true == 0:
+            recall = 1.0
+        else:
+            recall = n_hit / n_true
+
+        set_size = len(refined)
+
+        recalls.append(recall)
+        sizes.append(set_size)
+
+        if recall == 1.0:
+            n_full_recall += 1
+        else:
+            n_gt_rejected += (n_true - n_hit)
+
+        fp_in_cp = sample['cp_set'] - true_sources
+        fp_in_refined = refined - true_sources
+        total_fp_removed += len(fp_in_cp) - len(fp_in_refined)
+        total_fp_remaining += len(fp_in_refined)
+
+    avg_recall = float(np.dot(sample_weights, np.asarray(recalls))) / weight_sum if n_samples > 0 else 0.0
+    empirical_risk = 1.0 - avg_recall
+    avg_size = float(np.dot(sample_weights, np.asarray(sizes))) / weight_sum if n_samples > 0 else 0.0
+
+    return {
+        'risk': empirical_risk,
+        'efficiency': -avg_size,
+        'risk_details': {
+            'avg_recall': avg_recall,
+            'n_full_recall': n_full_recall,
+            'n_samples': n_samples,
+            'n_gt_rejected': n_gt_rejected,
+            'recall_std': np.std(recalls) if recalls else 0.0,
+            'recall_min': np.min(recalls) if recalls else 0.0,
+            'weighted': weighted_mode,
+        },
+        'eff_details': {
+            'avg_size': avg_size,
+            'size_std': np.std(sizes) if sizes else 0.0,
+            'size_min': np.min(sizes) if sizes else 0.0,
+            'size_max': np.max(sizes) if sizes else 0.0,
+            'total_fp_removed': total_fp_removed,
+            'total_fp_remaining': total_fp_remaining,
+        }
+    }
 
 
 def compute_empirical_risk(lambda_config: Tuple[float, float, float],
@@ -63,49 +194,8 @@ def compute_empirical_risk(lambda_config: Tuple[float, float, float],
     Returns:
         Tuple of (empirical_risk, details_dict)
     """
-    total_recall = 0.0
-    n_samples = len(samples)
-    n_gt_rejected = 0
-    n_full_recall = 0
-    recalls = []
-    
-    for sample in samples:
-        recall, _, _ = evaluate_lambda_config(
-            lambda_config,
-            sample['probs'],
-            sample['ground_truths'],
-            sample['cp_set'],
-            G,
-            sample.get('infected_nodes'),
-            gamma
-        )
-        recalls.append(recall)
-        total_recall += recall
-        
-        if recall == 1.0:
-            n_full_recall += 1
-        else:
-            # Count GT sources that were rejected
-            gt_sources = set(np.nonzero(sample['ground_truths'])[0])
-            rules = LambdaRules(lambda_config[0], lambda_config[1], lambda_config[2], gamma)
-            refined = rules.refine_cp_set(
-                sample['cp_set'], sample['probs'], G, sample.get('infected_nodes')
-            )
-            n_gt_rejected += len(gt_sources) - len(gt_sources & refined)
-    
-    avg_recall = total_recall / n_samples if n_samples > 0 else 0.0
-    empirical_risk = 1.0 - avg_recall
-    
-    details = {
-        'avg_recall': avg_recall,
-        'n_full_recall': n_full_recall,
-        'n_samples': n_samples,
-        'n_gt_rejected': n_gt_rejected,
-        'recall_std': np.std(recalls) if recalls else 0.0,
-        'recall_min': np.min(recalls) if recalls else 0.0
-    }
-    
-    return empirical_risk, details
+    summary = compute_candidate_summary(lambda_config, samples, G, gamma)
+    return summary['risk'], summary['risk_details']
 
 
 def compute_efficiency(lambda_config: Tuple[float, float, float],
@@ -125,48 +215,8 @@ def compute_efficiency(lambda_config: Tuple[float, float, float],
     Returns:
         Tuple of (negative_avg_size, details_dict)
     """
-    total_size = 0.0
-    n_samples = len(samples)
-    sizes = []
-    total_fp_removed = 0
-    total_fp_remaining = 0
-    
-    for sample in samples:
-        _, _, size = evaluate_lambda_config(
-            lambda_config,
-            sample['probs'],
-            sample['ground_truths'],
-            sample['cp_set'],
-            G,
-            sample.get('infected_nodes'),
-            gamma
-        )
-        sizes.append(size)
-        total_size += size
-        
-        # Count FP statistics
-        gt_sources = set(np.nonzero(sample['ground_truths'])[0])
-        rules = LambdaRules(lambda_config[0], lambda_config[1], lambda_config[2], gamma)
-        refined = rules.refine_cp_set(
-            sample['cp_set'], sample['probs'], G, sample.get('infected_nodes')
-        )
-        fp_in_cp = sample['cp_set'] - gt_sources
-        fp_in_refined = refined - gt_sources
-        total_fp_removed += len(fp_in_cp) - len(fp_in_refined)
-        total_fp_remaining += len(fp_in_refined)
-    
-    avg_size = total_size / n_samples if n_samples > 0 else 0.0
-    
-    details = {
-        'avg_size': avg_size,
-        'size_std': np.std(sizes) if sizes else 0.0,
-        'size_min': np.min(sizes) if sizes else 0.0,
-        'size_max': np.max(sizes) if sizes else 0.0,
-        'total_fp_removed': total_fp_removed,
-        'total_fp_remaining': total_fp_remaining
-    }
-    
-    return -avg_size, details  # Negative for efficiency (smaller is better)
+    summary = compute_candidate_summary(lambda_config, samples, G, gamma)
+    return summary['efficiency'], summary['eff_details']
 
 
 def is_pareto_dominated(candidate: LambdaCandidate, 
@@ -192,7 +242,6 @@ def is_pareto_dominated(candidate: LambdaCandidate,
                            other.efficiency >= candidate.efficiency)
         strictly_better = (other.risk < candidate.risk or 
                           other.efficiency > candidate.efficiency)
-        
         if at_least_as_good and strictly_better:
             return True
     
@@ -216,8 +265,9 @@ def find_pareto_frontier(candidates: List[LambdaCandidate]) -> List[LambdaCandid
     for candidate in candidates:
         if not is_pareto_dominated(candidate, candidates):
             pareto_frontier.append(candidate)
-    
+
     return pareto_frontier
+
 
 
 def compute_binomial_pvalue(n_samples: int, empirical_risk: float, 
@@ -225,20 +275,30 @@ def compute_binomial_pvalue(n_samples: int, empirical_risk: float,
     """
     Compute binomial tail p-value for risk control.
     
-    p = P(Binom(n, epsilon) <= n * empirical_risk)
+    Tests H₀: true risk ≤ ε (configuration is safe).
+    
+    p = P(X >= k | X ~ Binom(n, ε))
+      = 1 - P(X <= k-1 | X ~ Binom(n, ε))
+      = 1 - binom.cdf(k - 1, n, ε)
+    
+    A configuration PASSES (is accepted as safe) when p_value > delta,
+    meaning we cannot reject H₀ at level delta.
+    A configuration FAILS when p_value <= delta, meaning the observed
+    failures are statistically unlikely under H₀: risk <= epsilon.
     
     Args:
         n_samples: Number of validation samples
-        empirical_risk: Observed empirical risk
-        epsilon: Target risk level
+        empirical_risk: Observed empirical risk (fraction of failures)
+        epsilon: Target risk level (e.g., 0.1)
     
     Returns:
-        P-value
+        P-value (probability of observing >= k failures under H₀)
     """
-    n_failures = int(np.ceil(n_samples * empirical_risk))
-    p_value = binom.cdf(n_failures, n_samples, epsilon)
+    k = int(np.ceil(n_samples * empirical_risk))
+    if k == 0:
+        return 1.0  # Zero failures → clearly safe
+    p_value = 1.0 - binom.cdf(k - 1, n_samples, epsilon)
     return p_value
-
 
 class LTTCalibrator:
     """
@@ -255,9 +315,12 @@ class LTTCalibrator:
         n_grid_points: Number of points per dimension in lambda grid
     """
     
-    def __init__(self, alpha: float = 0.1, delta: float = 0.1, 
+    def __init__(self, alpha: float = 0.1, delta: float = 0.1,
                  epsilon: float = 0.1, gamma: float = 1.0,
-                 n_grid_points: int = 10):
+                 n_grid_points: int = 10,
+                 n_jobs: Optional[int] = None,
+                 reweight_opt: bool = False,
+                 reweight_strength: float = 1.0):
         """
         Initialize LTT calibrator.
         
@@ -267,12 +330,51 @@ class LTTCalibrator:
             epsilon: Target risk level
             gamma: Distance decay for lambda rules
             n_grid_points: Grid resolution per dimension
+            n_jobs: Number of worker processes for Stage 1 candidate scoring.
+                None/0 uses auto, -1 uses all CPUs.
+            reweight_opt: Whether to reweight optimization samples in Stage 1.
+            reweight_strength: Strength of optimization reweighting (>=0).
         """
         self.alpha = alpha
         self.delta = delta
         self.epsilon = epsilon
         self.gamma = gamma
-        self.n_grid_points = n_grid_points
+        self.n_grid_points = int(np.clip(n_grid_points, 2, MAX_N_GRID))
+        self.n_jobs = _resolve_n_jobs(n_jobs)
+        self.reweight_opt = reweight_opt
+        self.reweight_strength = max(0.0, float(reweight_strength))
+
+    def _compute_opt_sample_weights(self, samples: List[Dict]) -> np.ndarray:
+        """Compute optimization-split sample weights from CP residual misses.
+
+        Weight_i = 1 + s * normalized(1 - CP_recall_i), then normalized to mean 1.
+        This only affects Stage 1 ranking; Stage 2 testing remains unchanged.
+        """
+        n_samples = len(samples)
+        if n_samples == 0 or not self.reweight_opt:
+            return np.ones(n_samples, dtype=float)
+
+        misses = np.zeros(n_samples, dtype=float)
+        for i, sample in enumerate(samples):
+            gt_sources = set(np.nonzero(sample['ground_truths'])[0])
+            if len(gt_sources) == 0:
+                misses[i] = 0.0
+                continue
+
+            cp_set = sample['cp_set']
+            cp_recall = len(cp_set & gt_sources) / len(gt_sources)
+            misses[i] = 1.0 - cp_recall
+
+        denom = float(np.max(misses)) if n_samples > 0 else 0.0
+        if denom <= 0.0:
+            return np.ones(n_samples, dtype=float)
+
+        normalized = misses / denom
+        weights = 1.0 + self.reweight_strength * normalized
+        mean_w = float(np.mean(weights))
+        if mean_w > 0.0:
+            weights = weights / mean_w
+        return weights
     
     def _prepare_samples(self, probs_list: List[np.ndarray],
                          ground_truths_list: List[np.ndarray],
@@ -305,7 +407,8 @@ class LTTCalibrator:
         
         return samples
     
-    def _create_candidates(self, samples: List[Dict], G: nx.Graph) -> List[LambdaCandidate]:
+    def _create_candidates(self, samples: List[Dict], G: nx.Graph,
+                           sample_weights: Optional[np.ndarray] = None) -> List[LambdaCandidate]:
         """
         Create candidate list with computed risk and efficiency.
         
@@ -318,17 +421,46 @@ class LTTCalibrator:
         """
         grid = generate_lambda_grid(self.n_grid_points)
         candidates = []
-        
-        for l1, l2, l3 in grid:
-            config = (l1, l2, l3)
-            risk, _ = compute_empirical_risk(config, samples, G, self.gamma)
-            efficiency, _ = compute_efficiency(config, samples, G, self.gamma)
-            
-            candidate = LambdaCandidate(
-                lambda1=l1, lambda2=l2, lambda3=l3,
-                risk=risk, efficiency=efficiency
-            )
-            candidates.append(candidate)
+
+        if len(grid) == 0:
+            return candidates
+
+        use_parallel = self.n_jobs > 1 and len(grid) > 1
+
+        if use_parallel:
+            n_workers = min(self.n_jobs, len(grid))
+            chunksize = max(1, len(grid) // (n_workers * 4))
+            with mp.Pool(
+                processes=n_workers,
+                initializer=_init_candidate_pool,
+                initargs=(samples, G, self.gamma, sample_weights)
+            ) as pool:
+                eval_results = pool.map(_evaluate_candidate_pool, grid, chunksize=chunksize)
+
+            for config, risk, efficiency in eval_results:
+                candidates.append(
+                    LambdaCandidate(
+                        lambda1=config[0],
+                        lambda2=config[1],
+                        lambda3=config[2],
+                        risk=risk,
+                        efficiency=efficiency,
+                    )
+                )
+        else:
+            for config in grid:
+                summary = compute_candidate_summary(
+                    config, samples, G, self.gamma, sample_weights=sample_weights
+                )
+                candidates.append(
+                    LambdaCandidate(
+                        lambda1=config[0],
+                        lambda2=config[1],
+                        lambda3=config[2],
+                        risk=summary['risk'],
+                        efficiency=summary['efficiency'],
+                    )
+                )
         
         return candidates
     
@@ -387,8 +519,16 @@ class LTTCalibrator:
         # Stage 1: Find Pareto frontier on optimization set
         if verbose:
             log("Stage 1: Finding Pareto frontier on optimization set...")
+            log(f"  Stage 1 workers: {self.n_jobs}")
+
+        opt_weights = self._compute_opt_sample_weights(opt_samples)
+        if verbose and self.reweight_opt:
+            log(
+                f"  Stage 1 reweighting: enabled (strength={self.reweight_strength:.2f}, "
+                f"w_min={np.min(opt_weights):.3f}, w_max={np.max(opt_weights):.3f})"
+            )
         
-        candidates = self._create_candidates(opt_samples, G)
+        candidates = self._create_candidates(opt_samples, G, sample_weights=opt_weights)
         pareto_candidates = find_pareto_frontier(candidates)
         
         if verbose:
@@ -408,12 +548,10 @@ class LTTCalibrator:
         
         for candidate in pareto_candidates:
             # Compute detailed empirical risk on validation set
-            val_risk, risk_details = compute_empirical_risk(
-                candidate.config, val_samples, G, self.gamma, logger
-            )
-            _, eff_details = compute_efficiency(
-                candidate.config, val_samples, G, self.gamma
-            )
+            summary = compute_candidate_summary(candidate.config, val_samples, G, self.gamma)
+            val_risk = summary['risk']
+            risk_details = summary['risk_details']
+            eff_details = summary['eff_details']
             
             # Compute p-value
             p_value = compute_binomial_pvalue(n_val, val_risk, self.epsilon)
@@ -486,6 +624,9 @@ def calibrate_ltt(calibration_data: Dict, G: nx.Graph,
                   alpha: float = 0.1, delta: float = 0.1, 
                   epsilon: float = 0.1, gamma: float = 1.0,
                   n_grid_points: int = 10,
+                  n_jobs: Optional[int] = None,
+                  reweight_opt: bool = False,
+                  reweight_strength: float = 1.0,
                   verbose: bool = True,
                   logger: Optional[logging.Logger] = None) -> Tuple[Optional[Tuple[float, float, float]], 
                                                   List[Tuple[float, float, float]],
@@ -501,13 +642,31 @@ def calibrate_ltt(calibration_data: Dict, G: nx.Graph,
         epsilon: Target risk level
         gamma: Distance decay parameter
         n_grid_points: Grid resolution
+        n_jobs: Number of worker processes for Stage 1 (None/0 auto, -1 all CPUs)
+        reweight_opt: Enable optimization-only residual reweighting in Stage 1.
+        reweight_strength: Strength of Stage 1 residual reweighting.
         verbose: Print progress
         logger: Optional logger for detailed output
     
     Returns:
         Tuple of (best_lambda, valid_lambdas_list, details_dict)
     """
-    calibrator = LTTCalibrator(alpha, delta, epsilon, gamma, n_grid_points)
+    effective_n_grid = int(np.clip(n_grid_points, 2, MAX_N_GRID))
+    if logger and effective_n_grid != n_grid_points:
+        logger.warning(
+            f"Requested n_grid={n_grid_points} exceeds budget policy. "
+            f"Clipping to {effective_n_grid}."
+        )
+    calibrator = LTTCalibrator(
+        alpha,
+        delta,
+        epsilon,
+        gamma,
+        effective_n_grid,
+        n_jobs=n_jobs,
+        reweight_opt=reweight_opt,
+        reweight_strength=reweight_strength,
+    )
     return calibrator.calibrate(calibration_data, G, verbose=verbose, logger=logger)
 
 

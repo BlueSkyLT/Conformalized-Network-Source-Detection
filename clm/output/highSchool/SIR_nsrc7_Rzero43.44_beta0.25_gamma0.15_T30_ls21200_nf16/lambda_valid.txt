@@ -1,18 +1,13 @@
-Best Lambda: (0.1, 0.5, 0.5)
-Lambda1 (Diversity): 0.1000
-Lambda2 (Quality): 0.5000
-Lambda3 (Stopping): 0.5000
+Best Lambda: (0.5, 0.05, 1.0)
+Lambda1 (Diversity): 0.5000
+Lambda2 (Quality): 0.0500
+Lambda3 (Stopping): 1.0000
 
-Valid Lambdas (5 total):
-  (1.0, 0.01, 2.0)
-  (1.0, 0.5, 2.0)
-  (0.1, 0.5, 2.0)
-  (0.1, 0.5, 0.5)
-  (1.0, 0.5, 0.5)
+Valid Lambdas (0 total):
 
 --- Summary ---
-GT sources falsely rejected: 2622
-Samples with GT rejection: 400/400
-FPs correctly removed: 306594
-FPs still included: 206
-Coverage drop: 1.0000
+GT sources falsely rejected: 433
+Samples with GT rejection: 275/400
+FPs correctly removed: 292622
+FPs still included: 14178
+Coverage drop: 0.6875
